@@ -18,6 +18,8 @@
 # At03 the historical00 is the preserved00 PRIOR, not the00 analysis.
 # Strong coupling follows the six-member driver: two independent DA passes
 # from the same prior, followed by transplantation of the first-pass ocean.
+# Prior inflation starts from the namelist at 00 UTC and is carried forward
+# from the preceding analysis of the same DART stage at 01/02/03 UTC.
 #
 # Runtime products and generated job scripts live in RUN_ROOT, separated by
 # group/filter/cycle/stage. Original production scripts and inputs stay intact.
@@ -41,7 +43,10 @@ set -Eeuo pipefail
 export MODE="${MODE:-RUN}"                          # RUN / PREFLIGHT / DRY_RUN
 export PROJECT_ROOT="${PROJECT_ROOT:-/share/home/lililei1/kcfu/tc_mangkhut}"
 export SCRATCH_ROOT="${SCRATCH_ROOT:-/scratch/lililei1/kcfu/tc_mangkhut}"
-export RUN_ROOT="${RUN_ROOT:-${SCRATCH_ROOT}/5cyclingDA/50mem_hourly}"
+export FREE_FORECAST_MODE="${FREE_FORECAST_MODE:-ensemble}"  # ensemble / mean (03-09 UTC)
+default_run_root="${SCRATCH_ROOT}/5cyclingDA/50mem_hourly"
+if [[ "$FREE_FORECAST_MODE" == mean ]]; then default_run_root+="_mean"; fi
+export RUN_ROOT="${RUN_ROOT:-$default_run_root}"
 export INITIAL_PRIOR_DIR="${INITIAL_PRIOR_DIR:-${PROJECT_ROOT}/4assimilation/0mem_all_time/cyclingDA/10_00_00}"
 export HISTORY_ROOT="${HISTORY_ROOT:-${SCRATCH_ROOT}/2ens_free_fcst}"
 export BC_ROOT="${BC_ROOT:-${PROJECT_ROOT}/1icbc}"
@@ -84,10 +89,12 @@ export CYCLE_DRIVER_SOURCE="${BASH_SOURCE[0]}"
 exec "${PYTHON_EXE}" - <<'CYCLE_PYTHON'
 from __future__ import annotations
 
+from contextlib import ExitStack
 import dataclasses
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+from itertools import product
 import json
 import math
 import os
@@ -207,6 +214,7 @@ class Config:
     wrf_mpi: str = "mpiexec.hydra"
     bc_pattern: str = "mem{mem:03d}/BC/wrfbdy_d01_mem{mem:03d}"
     ic_pattern: str = "mem{mem:03d}/IC/wrfinput_2018091000_mem{mem:03d}"
+    free_forecast_mode: str = "ensemble"
 
     @property
     def root(self):
@@ -235,7 +243,7 @@ class Config:
         return (self.ic_root or self.project / "1icbc") / self.ic_pattern.format(mem=member)
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls, *, free_forecast_mode="ensemble"):
         def enabled(name):
             value = os.environ.get(name, "1")
             if value not in ("0", "1"):
@@ -263,7 +271,10 @@ class Config:
         opts["groups"] = tuple(i for i in (1, 2, 3) if enabled(f"RUN_GROUP_{i}"))
         opts["filters"] = tuple(f for f in ("EAKF", "QCF_RHF") if enabled(f"RUN_{f}"))
         opts["resume"] = enabled("RESUME")
+        opts["free_forecast_mode"] = free_forecast_mode
         cfg = cls(**opts)
+        if cfg.free_forecast_mode not in ("ensemble", "mean"):
+            raise DriverError("FREE_FORECAST_MODE must be ensemble or mean")
         if not cfg.groups or not cfg.filters:
             raise DriverError("select at least one coupling group and one filter")
         if cfg.hx_domain not in DOMAINS or cfg.channel not in range(1, 7):
@@ -291,6 +302,10 @@ def input_source(cfg, root, cycle, moment, domain, member):
     return prior_file(root, moment, domain, member)
 
 
+def use_mean_forecast(cfg, cycle):
+    return cfg.free_forecast_mode == "mean" and cycle.time == cycles()[-1].time
+
+
 def plan(cfg):
     return {"members": 50, "domains": list(DOMAINS), "hx_state_domain": cfg.hx_domain,
             "boundary_mem001": str(cfg.bc(1)), "initialization_mem001": str(cfg.ic(1)),
@@ -298,6 +313,7 @@ def plan(cfg):
         {"group": exp.group, "filter": exp.filter, "root": str(cfg.root / exp.name),
          "update_ocean": exp.update_ocean, "run_ocean": exp.run_ocean,
          "cycles": [{"analysis": stamp(c.time), "end": stamp(c.end), "forecast_hours": c.hours,
+                     "forecast_members": 1 if use_mean_forecast(cfg, c) else len(MEMBERS),
                      "lag_hours": list(c.lags), "lacc_times": [stamp(t) for t in c.lacc_times],
                      "hx_sources_mem001": [str(input_source(cfg, cfg.root / exp.name, c, t,
                                                               cfg.hx_domain, 1)) for t in c.lacc_times]}
@@ -675,10 +691,11 @@ def dart_job_script(cfg, work):
             "touch dart_done\n")
 
 
-def wrf_job_script(cfg, work_root, identity):
+def wrf_job_script(cfg, work_root, identity, mean=False):
     command = shlex.join(shlex.split(cfg.wrf_mpi) + ["./wrf.exe"])
-    return ("#!/usr/bin/env bash\nset -Eeuo pipefail\n"
-            'mem=$(printf "%03d" "${LSB_JOBINDEX:?missing array index}")\n'
+    member_dir = ('mem=mean\n' if mean else
+                  'mem=$(printf "%03d" "${LSB_JOBINDEX:?missing array index}")\n')
+    return (f"#!/usr/bin/env bash\nset -Eeuo pipefail\n{member_dir}"
             f"cd {shlex.quote(str(work_root))}/\"${{mem}}\"\n"
             "ulimit -s unlimited\nulimit -d unlimited\n"
             "export I_MPI_DEVICE=rdssm WRFIO_NCD_LARGE_FILE_SUPPORT=1\n"
@@ -798,6 +815,52 @@ def validate_dart_outputs(work, cycle, ocean):
     return paths
 
 
+def dart_prior_inflation_overrides(template, cycle):
+    section = re.search(r"^[ \t]*&filter_nml\b(.*?)^[ \t]*/", template.read_text(), re.I | re.M | re.S)
+    if section is None:
+        return {}
+    settings = {key.lower(): [item.strip() for item in value.split(",")]
+                for key, value in re.findall(r"^[ \t]*(\w+)[ \t]*=[ \t]*([^!\n]*)", section[1], re.M)}
+    prior_flavor = settings.get("inf_flavor", ["0"])[0].strip("'\"").upper()
+    if prior_flavor not in {"2", "3", "5", "VARYING_SS_INFLATION", "SINGLE_SS_INFLATION", "ENHANCED_SS_INFLATION"}:
+        return {}
+
+    read_prior = ".false." if cycle.time == START else ".true."
+    overrides = {}
+    for option in ("inf_initial_from_restart", "inf_sd_initial_from_restart"):
+        values = settings.get(option, [])
+        read_posterior = values[1] if len(values) > 1 and values[1] else ".false."
+        overrides[f"filter_nml.{option}"] = f"{read_prior}, {read_posterior}"
+    return overrides
+
+
+def dart_prior_inflation_outputs(source, moment, work, ocean):
+    import netCDF4 as nc
+
+    required = (ATM_VARS + ("," + OCEAN_VARS if ocean else "")).split(",")
+    paths = []
+    for domain in DOMAINS:
+        with nc.Dataset(work / f"wrfinput_{domain}") as state:
+            for statistic in ("mean", "sd"):
+                path = require_file(source / f"output_priorinf_{statistic}_{domain}.nc")
+                try:
+                    with nc.Dataset(path) as inflation:
+                        if "Times" in inflation.variables and read_nc_times(inflation) != (moment,):
+                            raise DriverError(f"{path}: inflation valid time must be {stamp(moment)}")
+                        for name in required:
+                            var = inflation.variables.get(name)
+                            if var is None:
+                                raise DriverError(f"{path}: missing inflation variable {name}")
+                            reference = state.variables.get(name)
+                            if reference is None or var.shape != reference.shape:
+                                raise DriverError(f"{path}: inflation dimensions for {name} disagree with "
+                                                  f"{state.filepath()}")
+                except OSError as exc:
+                    raise DriverError(f"cannot read inflation restart {path}: {exc}") from exc
+                paths.append(path)
+    return paths
+
+
 def experiment_record(root):
     record = json.loads(require_file(root / "experiment.json").read_text())
     return record, Experiment(record["group"], record["filter"])
@@ -819,6 +882,8 @@ def run_dart_stage(cfg, root, cycle, stage, template, obs_file):
         log(f"{exp.name} {cycle.tag}: verified DART {stage} checkpoint")
         validate_dart_outputs(work, cycle, ocean)
         return work
+    template_path = cfg.templates / template
+    inflation_overrides = dart_prior_inflation_overrides(template_path, cycle)
     if (work / "failed").exists() and cfg.resume:
         work.rename(area / f"failed_{time.time_ns()}")
     job_record = work / "lsf_job.json"
@@ -840,16 +905,23 @@ def run_dart_stage(cfg, root, cycle, stage, template, obs_file):
             (work / f"output_list_{domain}.txt").write_text(
                 "".join(f"output_{domain}.mem{m:03d}\n" for m in MEMBERS))
             link_readonly(inputs[0], work / f"wrfinput_{domain}")
+        if inflation_overrides and cycle.time != START:
+            previous_time = cycle.time - timedelta(hours=1)
+            previous_work = root / "dart" / tag(previous_time) / stage / "work"
+            for source in dart_prior_inflation_outputs(previous_work, previous_time, work, ocean):
+                link_readonly(source, work / source.name.replace("output_", "input_", 1))
+            log(f"{exp.name} {cycle.tag}: DART {stage} prior inflation from {previous_work}")
         # A real copy fixes this stage's observation input even if a producer is
         # retried later; preserve the untouched template as well as the edited one.
         shutil.copy2(obs_file, work / "obs_seq.out")
-        shutil.copy2(cfg.templates / template, work / "template.nml")
-        write_namelist(cfg.templates / template, work / "input.nml", {
+        shutil.copy2(template_path, work / "template.nml")
+        write_namelist(template_path, work / "input.nml", {
             "filter_nml.ens_size": "50",
             "filter_nml.input_state_file_list": "'input_list_d01.txt', 'input_list_d02.txt'",
             "filter_nml.output_state_file_list": "'output_list_d01.txt', 'output_list_d02.txt'",
             "model_nml.num_domains": "2", "model_nml.assimilation_period_seconds": "3600",
             "algorithm_info_nml.qceff_table_filename": "'qceff_table_fkc.csv'" if exp.filter == "QCF_RHF" else "''",
+            **inflation_overrides,
         })
     scheduler = LSF(cfg)
     job_id = scheduler.submit(work, dart_job_script(cfg, work), job_name(root, cycle, stage),
@@ -863,6 +935,8 @@ def run_dart_stage(cfg, root, cycle, stage, template, obs_file):
         if not (work / "dart_done").is_file():
             raise DriverError(f"DART job {job_id}: missing successful-completion marker")
         outputs = validate_dart_outputs(work, cycle, ocean)
+        if inflation_overrides:
+            dart_prior_inflation_outputs(work, cycle.time, work, ocean)
     except DriverError as exc:
         (work / "failed").write_text(str(exc))
         raise
@@ -904,11 +978,90 @@ def assimilate(cfg, root, cycle, obs_files):
     log(f"{exp.name} {cycle.tag}: complete 50-member, two-domain analysis")
 
 
+def wrf_member_dir(member):
+    return "mean" if member == "mean" else f"{member:03d}"
+
+
+def write_wrf_mean(paths, destination, boundary=False):
+    """Copy WRF metadata and average numeric fields on the same grid and time."""
+    import netCDF4 as nc
+    import numpy as np
+
+    temporary = destination.with_name(destination.name + ".tmp")
+    shutil.copyfile(require_file(paths[0]), temporary)
+    cache = nc.get_chunk_cache()
+    nc.set_chunk_cache(size=0)
+    try:
+        with ExitStack() as stack:
+            sources = [stack.enter_context(nc.Dataset(require_file(path))) for path in paths]
+            output = stack.enter_context(nc.Dataset(temporary, "r+"))
+            if boundary:
+                def boundary_fields(ds):
+                    return {name for name in ds.variables if re.search(r"_BT?[XY][SE]$", name)}
+                fields = boundary_fields(output)
+                if not fields or any(boundary_fields(ds) != fields for ds in sources):
+                    raise DriverError(f"{destination}: missing or inconsistent member boundary fields")
+                fixed = ("Times", "md___thisbdytimee_x_t_d_o_m_a_i_n_m_e_t_a_data_",
+                         "md___nextbdytimee_x_t_d_o_m_a_i_n_m_e_t_a_data_")
+            else:
+                grid = {name for name in output.variables if name.startswith(("XLAT", "XLONG", "MAPFAC"))}
+                grid.update({"ZNU", "ZNW", "HGT", "LANDMASK", "XLAND"} & output.variables.keys())
+                fixed = ("Times", *sorted(grid))
+                preserve = {"XTIME", "ISLTYP", "IVGTYP", "LU_INDEX", "SCT_DOM", "XICE", "SEAICE",
+                            "OM_TINI", "OM_SINI"}
+                fields = {name for name, var in output.variables.items()
+                          if np.dtype(var.dtype).kind == "f" and name not in grid and name not in preserve}
+            for name in fixed:
+                if name not in output.variables:
+                    raise DriverError(f"{paths[0]}: missing {name} for {destination.name} average")
+                reference = output[name][:]
+                for ds in sources[1:]:
+                    if name not in ds.variables or not np.array_equal(reference, ds[name][:]):
+                        raise DriverError(f"{ds.filepath()}: incompatible {name} for {destination.name} average")
+            for name in sorted(fields):
+                target = output[name]
+                inputs = [ds.variables.get(name) for ds in sources]
+                for ds, var in zip(sources, inputs):
+                    if (var is None or var.dimensions != target.dimensions or var.shape != target.shape
+                            or var.dtype != target.dtype or var.dtype.kind != "f"):
+                        raise DriverError(f"{ds.filepath()}: incompatible {name} for {destination.name} average")
+
+                # Match the template's chunks, limiting the working arrays for
+                # contiguous variables and for unusually large NetCDF chunks.
+                chunks = target.chunking()
+                tile = [min(n, c) for n, c in zip(target.shape, chunks)] if isinstance(chunks, list) else list(target.shape)
+                if any(n == 0 for n in tile):
+                    continue
+                while math.prod(tile) > 12_000_000:
+                    axis = tile.index(max(tile))
+                    tile[axis] = (tile[axis] + 1) // 2
+                for start in product(*(range(0, n, step) for n, step in zip(target.shape, tile))):
+                    section = tuple(slice(i, i + step) for i, step in zip(start, tile))
+                    total = None
+                    for ds, var in zip(sources, inputs):
+                        values = np.ma.asarray(var[section])
+                        mask = np.ma.getmaskarray(values)
+                        if total is None:
+                            total = np.zeros(values.shape, dtype="f8")
+                            shared_mask = mask
+                        if (boundary and mask.any()) or not np.array_equal(mask, shared_mask):
+                            raise DriverError(f"{ds.filepath()}: invalid or inconsistent missing values in {name}")
+                        if not (np.isfinite(values.data) | mask).all():
+                            raise DriverError(f"{ds.filepath()}: nonfinite values in {name}")
+                        np.add(total, values.data, out=total, where=~mask)
+                    target[section] = np.ma.array(total / len(inputs), mask=shared_mask)
+        temporary.replace(destination)
+    finally:
+        nc.set_chunk_cache(*cache)
+        temporary.unlink(missing_ok=True)
+
+
 def prepare_wrf_member(cfg, root, cycle, member):
     _, exp = experiment_record(root)
-    work = root / "run_wrf" / cycle.tag / f"{member:03d}"
+    member_dir = wrf_member_dir(member)
+    work = root / "run_wrf" / cycle.tag / member_dir
     if work.exists():
-        old_logs = root / "logs" / cycle.tag / f"{member:03d}_{time.time_ns()}"
+        old_logs = root / "logs" / cycle.tag / f"{member_dir}_{time.time_ns()}"
         old_logs.mkdir(parents=True)
         for path in work.iterdir():
             if path.name.startswith("rsl.") and path.is_file():
@@ -916,18 +1069,29 @@ def prepare_wrf_member(cfg, root, cycle, member):
         shutil.rmtree(work)
     # A crash during archiving can leave only some files here. Remove that
     # uncommitted partial archive before starting a fresh member attempt.
-    archive = root / "wrfout" / cycle.tag / f"{member:03d}"
+    archive = root / "wrfout" / cycle.tag / member_dir
     if archive.exists():
         shutil.rmtree(archive)
     work.mkdir(parents=True)
     for source in wrf_static_entries(cfg):
         link_readonly(source, work / source.name)
-    for domain in DOMAINS:
-        source = root / "analysis" / cycle.tag / f"analysis_{domain}.mem{member:03d}"
-        validate_state(source, cycle.time)
-        shutil.copyfile(source, work / f"wrfinput_{domain}")
-    shutil.copyfile(cfg.bc(member), work / "wrfbdy_d01")
-    link_readonly(cfg.bc(member), work / "wrfbdy_d01_orig")
+    analysis = root / "analysis" / cycle.tag
+    bc_original = work / "wrfbdy_d01_orig"
+    if member == "mean":
+        for domain in DOMAINS:
+            inputs = [analysis / f"analysis_{domain}.mem{m:03d}" for m in MEMBERS]
+            for source in inputs:
+                validate_state(source, cycle.time, ("TSK", "XLAT", "XLONG"))
+            write_wrf_mean(inputs, work / f"wrfinput_{domain}")
+        write_wrf_mean([cfg.bc(m) for m in MEMBERS], bc_original, boundary=True)
+        validate_boundary(bc_original)
+    else:
+        for domain in DOMAINS:
+            source = analysis / f"analysis_{domain}.mem{member:03d}"
+            validate_state(source, cycle.time)
+            shutil.copyfile(source, work / f"wrfinput_{domain}")
+        link_readonly(cfg.bc(member), bc_original)
+    shutil.copyfile(bc_original, work / "wrfbdy_d01")
     link_readonly(cfg.dart_work / "update_wrf_bc", work / "update_wrf_bc")
     shutil.copy2(cfg.project / "0necessay_files/input.nml", work / "input.nml")
     overrides = {"time_control.run_days": "0", "time_control.run_hours": str(cycle.hours),
@@ -941,7 +1105,8 @@ def prepare_wrf_member(cfg, root, cycle, member):
             overrides[f"time_control.{prefix}_{part}"] = f"{value}, {value}"
     write_namelist(cfg.project / "0necessay_files/namelist.input.ens", work / "namelist.input", overrides)
     checked([work / "update_wrf_bc"], cwd=work, logfile=work / "update_bc.log")
-    link_readonly(cfg.ic(member), work / "wrfinput_d01_gfs")
+    # All members share the 3DPWP reference temperature and salinity profiles.
+    link_readonly(cfg.ic(1 if member == "mean" else member), work / "wrfinput_d01_gfs")
     for domain in DOMAINS:
         helper = cfg.project / f"0necessay_files/ad_omini_{domain}.py"
         checked([cfg.python, helper], cwd=work, logfile=work / f"ad_omini_{domain}.log")
@@ -956,8 +1121,8 @@ def expected_wrf_files(directory, cycle):
 
 
 def member_ready(root, cycle, member, identity):
-    work = root / "run_wrf" / cycle.tag / f"{member:03d}"
-    archive = root / "wrfout" / cycle.tag / f"{member:03d}"
+    work = root / "run_wrf" / cycle.tag / wrf_member_dir(member)
+    archive = root / "wrfout" / cycle.tag / wrf_member_dir(member)
     checkpoint = archive / "member_done.json"
     if checkpoint_ok(checkpoint, identity, True):
         return True
@@ -1035,8 +1200,8 @@ def publish_next_prior(root, cycle, domain, member, archived):
 
 
 def archive_member(root, cycle, member, identity):
-    work = root / "run_wrf" / cycle.tag / f"{member:03d}"
-    archive = root / "wrfout" / cycle.tag / f"{member:03d}"
+    work = root / "run_wrf" / cycle.tag / wrf_member_dir(member)
+    archive = root / "wrfout" / cycle.tag / wrf_member_dir(member)
     checkpoint = archive / "member_done.json"
     if not checkpoint_ok(checkpoint, identity, True):
         archive.mkdir(parents=True, exist_ok=True)
@@ -1049,9 +1214,10 @@ def archive_member(root, cycle, member, identity):
         for path, moment in expected_wrf_files(archive, cycle):
             validate_state(path, moment, ("TSK",))
             files.append(path)
-        for domain in DOMAINS:
-            publish_next_prior(root, cycle, domain, member, archive / f"wrfout_{domain}_{stamp(cycle.end)}")
-        files += [prior_file(root, cycle.end, domain, member) for domain in DOMAINS]
+        if member != "mean":
+            for domain in DOMAINS:
+                publish_next_prior(root, cycle, domain, member, archive / f"wrfout_{domain}_{stamp(cycle.end)}")
+            files += [prior_file(root, cycle.end, domain, member) for domain in DOMAINS]
         save_checkpoint(checkpoint, identity, files)
     return [archive / path.name for path, _ in expected_wrf_files(archive, cycle)]
 
@@ -1065,6 +1231,8 @@ def forecast(cfg, root, cycle):
         return
     scheduler = LSF(cfg)
     jobs = root / "jobs" / cycle.tag
+    mean = use_mean_forecast(cfg, cycle)
+    forecast_members = {1: "mean"} if mean else {member: member for member in MEMBERS}
     # On resume, wait for every previously submitted array to be definitively
     # terminal before inspecting, deleting or retrying any member files.
     previous = sorted(jobs.glob("attempt_*/lsf_job.json"))
@@ -1077,32 +1245,35 @@ def forecast(cfg, root, cycle):
         succeeded = scheduler.wait(str(job["job_id"]), members, allow_failure=True)
         states = ["DONE"] * len(members) if succeeded else scheduler.states(str(job["job_id"]), members)
         previous_states.update(zip(members, states))
-    ready = {m for m in MEMBERS if previous_states.get(m, "DONE") == "DONE"
-             and member_ready(root, cycle, m, identity)}
+    ready = {m for m, member in forecast_members.items() if previous_states.get(m, "DONE") == "DONE"
+             and member_ready(root, cycle, member, identity)}
     for attempt in range(len(list(jobs.glob("attempt_*"))) + 1, cfg.wrf_attempts + 1):
-        pending = tuple(m for m in MEMBERS if m not in ready)
+        pending = tuple(m for m in forecast_members if m not in ready)
         if not pending:
             break
-        for member in pending:
-            prepare_wrf_member(cfg, root, cycle, member)
+        for m in pending:
+            prepare_wrf_member(cfg, root, cycle, forecast_members[m])
         area = jobs / f"attempt_{attempt:02d}"
-        script = wrf_job_script(cfg, root / "run_wrf" / cycle.tag, identity)
+        script = wrf_job_script(cfg, root / "run_wrf" / cycle.tag, identity, mean)
         job_id = scheduler.submit(area, script, job_name(root, cycle, f"wrf{attempt}"),
                                   cfg.wrf_tasks, cfg.wrf_queue, pending)
         succeeded = scheduler.wait(job_id, pending, allow_failure=True)
         states = ["DONE"] * len(pending) if succeeded else scheduler.states(job_id, pending)
-        for member, state in zip(pending, states):
+        for m, state in zip(pending, states):
+            member = forecast_members[m]
             if state == "DONE" and member_ready(root, cycle, member, identity):
                 archive_member(root, cycle, member, identity)
-                ready.add(member)
-        log(f"{exp.name} {cycle.tag}: WRF attempt {attempt}, {len(ready)}/{len(MEMBERS)} members complete")
-    if ready != set(MEMBERS):
+                ready.add(m)
+        log(f"{exp.name} {cycle.tag}: WRF attempt {attempt}, {len(ready)}/{len(forecast_members)} forecasts complete")
+    if ready != set(forecast_members):
         raise DriverError(f"{exp.name} {cycle.tag}: WRF failed after {cfg.wrf_attempts} attempts: "
-                          + ", ".join(f"mem{m:03d}" for m in MEMBERS if m not in ready))
+                          + ", ".join(wrf_member_dir(member) for m, member in forecast_members.items()
+                                      if m not in ready))
     outputs = []
-    for member in MEMBERS:
+    for member in forecast_members.values():
         outputs += archive_member(root, cycle, member, identity)
-        outputs += [prior_file(root, cycle.end, domain, member) for domain in DOMAINS]
+        if not mean:
+            outputs += [prior_file(root, cycle.end, domain, member) for domain in DOMAINS]
     save_checkpoint(checkpoint, identity + ":forecast", outputs)
 
 
@@ -1248,7 +1419,7 @@ def run(cfg):
 
 
 def main():
-    cfg = Config.from_env()
+    cfg = Config.from_env(free_forecast_mode=os.environ.get("FREE_FORECAST_MODE", "ensemble"))
     mode = os.environ.get("MODE", "RUN")
     if mode == "DRY_RUN":
         print(json.dumps(plan(cfg), indent=2))

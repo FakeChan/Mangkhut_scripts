@@ -17,6 +17,7 @@
 #
 # Override defaults from the submitting shell (bsub propagates exported vars):
 #   RESUME=0 bsub < submit_50mem_cyclingDA.sh
+#   FREE_FORECAST_MODE=mean bsub < submit_50mem_cyclingDA.sh
 #   RUN_GROUP_1=1 RUN_GROUP_2=1 RUN_GROUP_3=1 bsub < submit_50mem_cyclingDA.sh
 # Or use the LSF -env option:
 #   bsub -env "MODE=PREFLIGHT" < submit_50mem_cyclingDA.sh
@@ -40,7 +41,10 @@ set -Eeo pipefail
 export MODE="${MODE:-RUN}"                          # RUN / PREFLIGHT / DRY_RUN
 export RESUME="${RESUME:-1}"                        # 1 = reuse verified stages
 export HX_STATE_DOMAIN="${HX_STATE_DOMAIN:-d01}"    # physical grid for H(x)
-export RUN_ROOT="${RUN_ROOT:-/scratch/lililei1/kcfu/tc_mangkhut/5cyclingDA/50mem_hourly_d01hx}"
+export FREE_FORECAST_MODE="${FREE_FORECAST_MODE:-ensemble}"
+default_run_root=/scratch/lililei1/kcfu/tc_mangkhut/5cyclingDA/50mem_hourly_d01hx
+if [[ "$FREE_FORECAST_MODE" == mean ]]; then default_run_root+="_mean"; fi
+export RUN_ROOT="${RUN_ROOT:-$default_run_root}"
 export RUN_GROUP_1="${RUN_GROUP_1:-0}"              # 1 = no ocean update/model
 export RUN_GROUP_2="${RUN_GROUP_2:-0}"              # 1 = ocean model, no update
 export RUN_GROUP_3="${RUN_GROUP_3:-1}"              # 1 = ocean update + model
@@ -105,6 +109,7 @@ echo " start (UTC)     : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo " driver          : ${DRIVER}"
 echo " MODE            : ${MODE}"
 echo " RESUME          : ${RESUME}"
+echo " FREE_FORECAST   : ${FREE_FORECAST_MODE}"
 echo " HX_STATE_DOMAIN : ${HX_STATE_DOMAIN}"
 echo " RUN_ROOT        : ${RUN_ROOT}"
 echo " groups 1/2/3    : ${RUN_GROUP_1}/${RUN_GROUP_2}/${RUN_GROUP_3}"
