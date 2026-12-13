@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-#BSUB -J cycle_50mem_hourly
+#BSUB -J cycle_50mem_3hourly
 #BSUB -q serial
 #BSUB -n 1
-#BSUB -oo cycle_50mem_hourly.out
-#BSUB -eo cycle_50mem_hourly.err
+#BSUB -oo cycle_50mem_3hourly.out
+#BSUB -eo cycle_50mem_3hourly.err
 #
 # One overall driver: observation production -> DART -> WRF, 50 members.
 # Edit the configuration below, then: bash run_driver_50mem_cyclingDA.sh
@@ -13,18 +13,18 @@
 # LSF environment. Python needs netCDF4/numpy (the deployed wrf environment).
 # No installation, server deployment or modification of source data is done.
 #
-# 00/01/02/03 UTC analyses; 1h/1h/1h/6h forecasts, finishing at09 UTC.
-# LACC NR and H(x) windows: 0,3,6 / 0,4,7 / 0,5,8 / 0,3,6 hours.
-# At03 the historical00 is the preserved00 PRIOR, not the00 analysis.
+# 00/03/06 UTC analyses with 3 h forecasts through 09 UTC.
+# LACC uses the same 0, 3, 6 h lags for NR and H(x) at every analysis.
+# The 03 and 06 windows reuse the preserved priors at earlier analyses.
 # Strong coupling follows the six-member driver: two independent DA passes
 # from the same prior, followed by transplantation of the first-pass ocean.
 # Prior inflation starts from the namelist at 00 UTC and is carried forward
-# from the preceding analysis of the same DART stage at 01/02/03 UTC.
+# from the preceding analysis of the same DART stage at 03 and 06 UTC.
 #
 # Runtime products and generated job scripts live in RUN_ROOT, separated by
 # group/filter/cycle/stage. Original production scripts and inputs stay intact.
-# IMPORTANT: the server BC checked on 2026-11-10 ends at06. Prepare member BCs
-# covering09 (including correct tendencies) and set BC_ROOT/BC_PATTERN first.
+# Prepare boundary files for all 50 members with effective time coverage
+# through 09 UTC, including the correct tendencies.
 # The driver refuses insufficient BCs BEFORE submitting any production job.
 # Existing complete stages are reusable only with RESUME=1 and matching inputs.
 # Resume fingerprints include source code, namelists, symlink targets, WRF
@@ -33,7 +33,7 @@
 # Set RUN_GROUP_1/2/3 and RUN_EAKF/RUN_QCF_RHF individually (0/1); all default1.
 # Directory layout: RUN_ROOT/oceanAssimXRunY/FILTER/{prior,analysis,wrfout,
 # run_wrf,dart,obs,jobs,logs}/TIME. Segment-start analysis output and the prior
-# at the same valid time are stored separately. Final output reaches09 UTC.
+# at the same valid time are stored separately. Final output reaches 09 UTC.
 # With ocean physics OFF, WRF omits OM_*: next priors retain the unchanged
 # previous ocean in an annotated COPY, while original wrfout stays archived.
 # All editable settings are here; the embedded Python is orchestration code.
@@ -43,8 +43,8 @@ set -Eeuo pipefail
 export MODE="${MODE:-RUN}"                          # RUN / PREFLIGHT / DRY_RUN
 export PROJECT_ROOT="${PROJECT_ROOT:-/share/home/lililei1/kcfu/tc_mangkhut}"
 export SCRATCH_ROOT="${SCRATCH_ROOT:-/scratch/lililei1/kcfu/tc_mangkhut}"
-export FREE_FORECAST_MODE="${FREE_FORECAST_MODE:-ensemble}"  # ensemble / mean (03-09 UTC)
-default_run_root="${SCRATCH_ROOT}/5cyclingDA/50mem_hourly"
+export FREE_FORECAST_MODE="${FREE_FORECAST_MODE:-ensemble}"  # ensemble / mean (06-09 UTC)
+default_run_root="${SCRATCH_ROOT}/5cyclingDA/50mem_3hourly"
 if [[ "$FREE_FORECAST_MODE" == mean ]]; then default_run_root+="_mean"; fi
 export RUN_ROOT="${RUN_ROOT:-$default_run_root}"
 export INITIAL_PRIOR_DIR="${INITIAL_PRIOR_DIR:-${PROJECT_ROOT}/4assimilation/0mem_all_time/cyclingDA/10_00_00}"
@@ -107,6 +107,8 @@ import sys
 import time
 
 START = datetime(2018, 9, 10, tzinfo=timezone.utc)
+CYCLE_HOURS = 3
+LACC_LAGS = (0, 3, 6)
 MEMBERS = tuple(range(1, 51))
 DOMAINS = ("d01", "d02")
 ATM_VARS = "MU,P,PH,QVAPOR,THM,U,V,W"
@@ -157,8 +159,22 @@ class Cycle:
 
 
 def cycles():
-    return tuple(Cycle(START + timedelta(hours=i), 6 if i == 3 else 1, lags)
-                 for i, lags in enumerate(((0, 3, 6), (0, 4, 7), (0, 5, 8), (0, 3, 6))))
+    return tuple(Cycle(START + timedelta(hours=h), CYCLE_HOURS, LACC_LAGS)
+                 for h in range(0, 9, CYCLE_HOURS))
+
+
+def previous_analysis(cycle):
+    """Follow the analysis schedule, independently of WRF history output times."""
+    if cycle.time == START:
+        return None
+    for previous in cycles():
+        if previous.end == cycle.time:
+            return previous.time
+    raise DriverError(f"No previous analysis for {cycle.tag}")
+
+
+def lacc_input_times():
+    return sorted({t for c in cycles() for t in c.lacc_times})
 
 
 @dataclass(frozen=True)
@@ -218,7 +234,7 @@ class Config:
 
     @property
     def root(self):
-        return self.run_root or self.scratch / "5cyclingDA/50mem_hourly"
+        return self.run_root or self.scratch / "5cyclingDA/50mem_3hourly"
 
     @property
     def initial_dir(self):
@@ -313,6 +329,8 @@ def plan(cfg):
         {"group": exp.group, "filter": exp.filter, "root": str(cfg.root / exp.name),
          "update_ocean": exp.update_ocean, "run_ocean": exp.run_ocean,
          "cycles": [{"analysis": stamp(c.time), "end": stamp(c.end), "forecast_hours": c.hours,
+                     "previous_analysis": stamp(previous_analysis(c)) if c.time != START else None,
+                     "assimilation_period_seconds": CYCLE_HOURS * 3600,
                      "forecast_members": 1 if use_mean_forecast(cfg, c) else len(MEMBERS),
                      "lag_hours": list(c.lags), "lacc_times": [stamp(t) for t in c.lacc_times],
                      "hx_sources_mem001": [str(input_source(cfg, cfg.root / exp.name, c, t,
@@ -498,24 +516,24 @@ def preflight(cfg):
     state_vars = (ATM_VARS + "," + OCEAN_VARS + ",TSK,XLAT,XLONG").split(",")
     hx_vars = ("T", "P", "PB", "PH", "PHB", "TSK", "T2", "Q2", "U10", "V10",
                "QVAPOR", "QCLOUD", "QICE", "PSFC", "HGT", "LANDMASK", "CLDFRA", "XLAT", "XLONG")
+    nr_times = lacc_input_times()
+    historical_times = [t for t in nr_times if t < START]
     for member in MEMBERS:
         for domain in DOMAINS:
             check(validate_state, cfg.initial_dir / f"firstguess_{domain}.mem{member:03d}", START,
                   tuple(set(state_vars) | (set(hx_vars) if domain == cfg.hx_domain else set())))
-        for hour in (3, 6):
-            moment = START - timedelta(hours=hour)
+        for moment in historical_times:
             check(validate_state, cfg.history_dir / f"mem{member:03d}" /
                   f"wrfout_{cfg.hx_domain}_{stamp(moment)}", moment, hx_vars)
         check(validate_state, cfg.ic(member), START, ("OM_TINI", "OM_SINI"))
         check(validate_boundary, cfg.bc(member))
     nr_vars = tuple(set(hx_vars) | {"QRAIN", "QSNOW", "QGRAUP", "OM_TMP"})
-    nr_times = sorted({t for c in cycles() for t in c.lacc_times})
     for moment in nr_times:
         check(validate_state, cfg.nr_dir / f"wrfout_d02_{stamp(moment)}", moment, nr_vars)
     if issues:
         raise DriverError("preflight failed; NO jobs submitted and NO runtime directories created:\n  - "
                           + "\n  - ".join(issues))
-    log("Preflight passed: all 50 members, both domains, LACC times and BC coverage through09")
+    log("Preflight passed: all 50 members, both domains, LACC times and BC coverage through 09 UTC")
 
 
 def atomic_json(path, value):
@@ -871,6 +889,26 @@ def job_name(root, cycle, stage):
     return f"c50_{token}_{cycle.tag}_{stage}"
 
 
+def prepare_dart_namelist(root, cycle, stage, template_path, work, exp):
+    inflation_overrides = dart_prior_inflation_overrides(template_path, cycle)
+    if inflation_overrides and cycle.time != START:
+        previous_time = previous_analysis(cycle)
+        previous_work = root / "dart" / tag(previous_time) / stage / "work"
+        ocean = template_path.name != "input.nml.air"
+        for source in dart_prior_inflation_outputs(previous_work, previous_time, work, ocean):
+            link_readonly(source, work / source.name.replace("output_", "input_", 1))
+        log(f"{exp.name} {cycle.tag}: DART {stage} prior inflation from {previous_work}")
+    write_namelist(template_path, work / "input.nml", {
+        "filter_nml.ens_size": "50",
+        "filter_nml.input_state_file_list": "'input_list_d01.txt', 'input_list_d02.txt'",
+        "filter_nml.output_state_file_list": "'output_list_d01.txt', 'output_list_d02.txt'",
+        "model_nml.num_domains": "2",
+        "model_nml.assimilation_period_seconds": str(CYCLE_HOURS * 3600),
+        "algorithm_info_nml.qceff_table_filename": "'qceff_table_fkc.csv'" if exp.filter == "QCF_RHF" else "''",
+        **inflation_overrides,
+    })
+
+
 def run_dart_stage(cfg, root, cycle, stage, template, obs_file):
     record, exp = experiment_record(root)
     area = root / "dart" / cycle.tag / stage
@@ -883,7 +921,6 @@ def run_dart_stage(cfg, root, cycle, stage, template, obs_file):
         validate_dart_outputs(work, cycle, ocean)
         return work
     template_path = cfg.templates / template
-    inflation_overrides = dart_prior_inflation_overrides(template_path, cycle)
     if (work / "failed").exists() and cfg.resume:
         work.rename(area / f"failed_{time.time_ns()}")
     job_record = work / "lsf_job.json"
@@ -905,24 +942,11 @@ def run_dart_stage(cfg, root, cycle, stage, template, obs_file):
             (work / f"output_list_{domain}.txt").write_text(
                 "".join(f"output_{domain}.mem{m:03d}\n" for m in MEMBERS))
             link_readonly(inputs[0], work / f"wrfinput_{domain}")
-        if inflation_overrides and cycle.time != START:
-            previous_time = cycle.time - timedelta(hours=1)
-            previous_work = root / "dart" / tag(previous_time) / stage / "work"
-            for source in dart_prior_inflation_outputs(previous_work, previous_time, work, ocean):
-                link_readonly(source, work / source.name.replace("output_", "input_", 1))
-            log(f"{exp.name} {cycle.tag}: DART {stage} prior inflation from {previous_work}")
         # A real copy fixes this stage's observation input even if a producer is
         # retried later; preserve the untouched template as well as the edited one.
         shutil.copy2(obs_file, work / "obs_seq.out")
         shutil.copy2(template_path, work / "template.nml")
-        write_namelist(template_path, work / "input.nml", {
-            "filter_nml.ens_size": "50",
-            "filter_nml.input_state_file_list": "'input_list_d01.txt', 'input_list_d02.txt'",
-            "filter_nml.output_state_file_list": "'output_list_d01.txt', 'output_list_d02.txt'",
-            "model_nml.num_domains": "2", "model_nml.assimilation_period_seconds": "3600",
-            "algorithm_info_nml.qceff_table_filename": "'qceff_table_fkc.csv'" if exp.filter == "QCF_RHF" else "''",
-            **inflation_overrides,
-        })
+        prepare_dart_namelist(root, cycle, stage, template_path, work, exp)
     scheduler = LSF(cfg)
     job_id = scheduler.submit(work, dart_job_script(cfg, work), job_name(root, cycle, stage),
                               cfg.dart_tasks, cfg.dart_queue)
@@ -935,7 +959,7 @@ def run_dart_stage(cfg, root, cycle, stage, template, obs_file):
         if not (work / "dart_done").is_file():
             raise DriverError(f"DART job {job_id}: missing successful-completion marker")
         outputs = validate_dart_outputs(work, cycle, ocean)
-        if inflation_overrides:
+        if dart_prior_inflation_overrides(template_path, cycle):
             dart_prior_inflation_outputs(work, cycle.time, work, ocean)
     except DriverError as exc:
         (work / "failed").write_text(str(exc))
@@ -1309,9 +1333,10 @@ def experiment_signature(cfg, exp):
     # input fields just to resume a serial driver.
     inputs = [cfg.bc(m) for m in MEMBERS] + [cfg.ic(m) for m in MEMBERS]
     inputs += [cfg.initial_dir / f"firstguess_{dom}.mem{m:03d}" for dom in DOMAINS for m in MEMBERS]
-    inputs += [cfg.history_dir / f"mem{m:03d}" / f"wrfout_{cfg.hx_domain}_{stamp(START - timedelta(hours=h))}"
-               for m in MEMBERS for h in (3, 6)]
-    inputs += [cfg.nr_dir / f"wrfout_d02_{stamp(t)}" for t in sorted({t for c in cycles() for t in c.lacc_times})]
+    nr_times = lacc_input_times()
+    inputs += [cfg.history_dir / f"mem{m:03d}" / f"wrfout_{cfg.hx_domain}_{stamp(t)}"
+               for m in MEMBERS for t in nr_times if t < START]
+    inputs += [cfg.nr_dir / f"wrfout_d02_{stamp(t)}" for t in nr_times]
     code = producer_sources(cfg)
     code += [cfg.project / f"0necessay_files/{name}" for name in
              ("input.nml", "namelist.input.ens", "ad_omini_d01.py", "ad_omini_d02.py")]
