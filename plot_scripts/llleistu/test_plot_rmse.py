@@ -251,6 +251,55 @@ class PlotRmseTest(unittest.TestCase):
             self.assertEqual(len(rows), 6, msg=name)
             self.assertAlmostEqual(float(rows[0]["rmse_k"]), expected, delta=0.01, msg=name)
 
+    def test_exclude_member_pair_only_001_and_default_strict(self):
+        other = datetime(2018, 9, 10, 6, 0)
+        psfc = 101000.0 + 1000.0 * ((NR_LAT - CLAT) ** 2 + (NR_LON - CLON) ** 2)
+        write_nc(plot_rmse.nr_file(self.root, other), NR_LAT, NR_LON,
+                 plane(NR_LAT, NR_LON), psfc=psfc)
+        base = plane(MLAT, MLON)
+        biases = {
+            ("oceanAssim0Run0", "EAKF"): 2.0,
+            ("oceanAssim0Run0", "QCF_RHF"): 3.0,
+            ("oceanAssim0Run1", "EAKF"): 4.0,
+            ("oceanAssim0Run1", "QCF_RHF"): 5.0,
+            ("oceanAssim1Run1", "EAKF"): 6.0,
+            ("oceanAssim1Run1", "QCF_RHF"): 7.0,
+        }
+        for exp in plot_rmse.EXPERIMENTS:
+            for filt in plot_rmse.FILTERS:
+                b = biases[(exp, filt)]
+                for t, b2 in ((TIME, 30.0), (other, 10.0)):
+                    write_nc(plot_rmse.member_file(self.root, exp, filt, "001", t),
+                             MLAT, MLON, base + b)
+                    write_nc(plot_rmse.member_file(self.root, exp, filt, "002", t),
+                             MLAT, MLON, base + b + b2)
+        with patch.object(plot_rmse, "MEMBERS", ["001", "002"]):
+            exclude = plot_rmse.parse_exclude_member_at(["2018-09-10_03:00:00=002"])
+            recs = plot_rmse.evaluate_time(self.root, TIME, exclude.get(TIME, ()))
+            other_recs = plot_rmse.evaluate_time(self.root, other, exclude.get(other, ()))
+        base_rmse = biases[plot_rmse.BASELINE]
+        recs = {(r["experiment"], r["filter"]): r for r in recs}
+        self.assertEqual(len(recs), 6)
+        for key, r in recs.items():
+            self.assertEqual(r["n_members"], 1, msg=str(key))
+            self.assertEqual(r["excluded_members"], "002", msg=str(key))
+            self.assertAlmostEqual(r["rmse_w_m2"], biases[key], delta=0.01, msg=str(key))
+            self.assertAlmostEqual(r["baseline_rmse_w_m2"], base_rmse, delta=0.01, msg=str(key))
+            self.assertAlmostEqual(r["improvement_percent"],
+                                   (base_rmse - biases[key]) / base_rmse * 100.0,
+                                   delta=0.01, msg=str(key))
+        other_recs = {(r["experiment"], r["filter"]): r for r in other_recs}
+        self.assertEqual(len(other_recs), 6)
+        for key, r in other_recs.items():
+            self.assertEqual(r["n_members"], 2, msg=str(key))
+            self.assertEqual(r["excluded_members"], "", msg=str(key))
+            self.assertAlmostEqual(r["rmse_w_m2"], biases[key] + 5.0, delta=0.01, msg=str(key))
+            self.assertAlmostEqual(r["baseline_rmse_w_m2"], base_rmse + 5.0, delta=0.01, msg=str(key))
+        plot_rmse.member_file(self.root, *plot_rmse.BASELINE, "002", TIME).unlink()
+        with patch.object(plot_rmse, "MEMBERS", ["001", "002"]):
+            with self.assertRaises(FileNotFoundError):
+                plot_rmse.evaluate_time(self.root, TIME)
+
 
 if __name__ == "__main__":
     unittest.main()

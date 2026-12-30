@@ -101,12 +101,42 @@ def build_nr_interpolator(path: Path, center_lat: float, center_lon: float,
     return _nr_interpolator(lats, lons, values, center_lat, center_lon, variable, path)
 
 
-def evaluate_time_variables(root: Path, t: datetime,
-                            variables: Sequence[str]) -> dict[str, list[dict]]:
+def parse_exclude_member_at(specs: Sequence[str]) -> dict[datetime, tuple[str, ...]]:
+    excluded: dict[datetime, set[str]] = {}
+    for spec in specs:
+        if "=" not in spec:
+            raise ValueError(f"invalid --exclude-member-at (expected TIME=MEMBER): {spec}")
+        time_str, member = (part.strip() for part in spec.split("=", 1))
+        if not time_str or not member:
+            raise ValueError(f"invalid --exclude-member-at (empty time or member): {spec}")
+        try:
+            t = datetime.strptime(time_str, "%Y-%m-%d_%H:%M:%S")
+        except ValueError as exc:
+            raise ValueError(f"invalid time in --exclude-member-at: {spec}") from exc
+        if member not in MEMBERS:
+            raise ValueError(f"unknown member in --exclude-member-at: {spec}")
+        excluded.setdefault(t, set()).add(member)
+    result: dict[datetime, tuple[str, ...]] = {}
+    for t, members in excluded.items():
+        if not members or members >= set(MEMBERS):
+            raise ValueError(
+                f"exclusion set for {wrf_time_name(t)} is empty or excludes all members")
+        result[t] = tuple(sorted(members))
+    return result
+
+
+def evaluate_time_variables(root: Path, t: datetime, variables: Sequence[str],
+                            excluded_members: Sequence[str] = ()) -> dict[str, list[dict]]:
     variables = list(dict.fromkeys(variables))
     for var in variables:
         if var not in VARIABLE_SPECS:
             raise ValueError(f"Unsupported variable: {var}")
+    excluded = set(excluded_members)
+    if excluded - set(MEMBERS):
+        raise ValueError(
+            f"Unknown excluded members for {wrf_time_name(t)}: {sorted(excluded - set(MEMBERS))}")
+    if excluded >= set(MEMBERS):
+        raise ValueError(f"No members left for {wrf_time_name(t)} after exclusions")
 
     nrf = nr_file(root, t)
     clat, clon, cpres = read_nr_tc_center(nrf)
@@ -125,6 +155,8 @@ def evaluate_time_variables(root: Path, t: datetime,
         for filt in FILTERS:
             stats = {var: {"rmses": [], "points": []} for var in variables}
             for mem in MEMBERS:
+                if mem in excluded:
+                    continue
                 mf = member_file(root, exp, filt, mem, t)
                 if not mf.exists():
                     raise FileNotFoundError(mf)
@@ -168,6 +200,7 @@ def evaluate_time_variables(root: Path, t: datetime,
                     "center_lon": clon,
                     "center_pressure": cpres,
                     "n_members": int(finite.sum()),
+                    "excluded_members": ";".join(sorted(excluded)),
                     "mean_points": float(np.mean(points)) if points else np.nan,
                     rmse_col: mean_rmse,
                     "source_cycle": source_cycle,
@@ -189,13 +222,15 @@ def evaluate_time_variables(root: Path, t: datetime,
     return records
 
 
-def evaluate_time(root: Path, t: datetime) -> list[dict]:
-    return evaluate_time_variables(root, t, (VARIABLE,))[VARIABLE]
+def evaluate_time(root: Path, t: datetime,
+                  excluded_members: Sequence[str] = ()) -> list[dict]:
+    return evaluate_time_variables(root, t, (VARIABLE,), excluded_members)[VARIABLE]
 
 
-def evaluate_worker(job: tuple[Path, datetime, tuple[str, ...]]) -> dict[str, list[dict]]:
-    root, t, variables = job
-    return evaluate_time_variables(root, t, variables)
+def evaluate_worker(job: tuple[Path, datetime, tuple[str, ...], tuple[str, ...]]
+                    ) -> dict[str, list[dict]]:
+    root, t, variables, excluded_members = job
+    return evaluate_time_variables(root, t, variables, excluded_members)
 
 
 def exp_color(exp: str) -> str:
@@ -244,6 +279,10 @@ def main() -> None:
                         help="WRF 2D variables to evaluate (default: HFX)")
     parser.add_argument("--workers", type=int, default=1,
                         help="Number of worker processes for times (default: 1)")
+    parser.add_argument("--exclude-member-at", action="append", default=[],
+                        metavar="TIME=MEMBER",
+                        help="Exclude a member at one time from all experiments and "
+                             "baseline (repeatable), e.g. 2018-09-10_08:30:00=033")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be >= 1")
@@ -251,9 +290,13 @@ def main() -> None:
     for var in variables:
         if var not in VARIABLE_SPECS:
             parser.error(f"unsupported variable: {var}")
+    try:
+        exclude_map = parse_exclude_member_at(args.exclude_member_at)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     times = build_times("2018-09-10_00:30:00", "2018-09-10_09:00:00", 30)
-    jobs = [(args.root, t, tuple(variables)) for t in times]
+    jobs = [(args.root, t, tuple(variables), exclude_map.get(t, ())) for t in times]
     results: list[dict[str, list[dict]]] = []
     if args.workers == 1:
         for t, job in zip(times, jobs):
