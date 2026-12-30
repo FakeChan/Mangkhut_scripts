@@ -2,9 +2,12 @@
 """Synthetic tests for plot_rmse.evaluate_time and plotting helpers."""
 from __future__ import annotations
 
+import csv
+import io
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -26,7 +29,7 @@ def plane(lat, lon):
     return 100.0 + 10.0 * (lon - CLON) + 20.0 * (lat - CLAT)
 
 
-def write_nc(path, lat, lon, hfx, psfc=None, fill=None):
+def write_nc(path, lat, lon, hfx, psfc=None, fill=None, fields=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     with Dataset(path, "w") as nc:
         nc.createDimension("Time", None)
@@ -38,6 +41,8 @@ def write_nc(path, lat, lon, hfx, psfc=None, fill=None):
         nc.createVariable("HFX", "f4", ("Time", "south_north", "west_east"), **kw)[0] = hfx
         if psfc is not None:
             nc.createVariable("PSFC", "f4", ("Time", "south_north", "west_east"))[0] = psfc
+        for name, arr in (fields or {}).items():
+            nc.createVariable(name, "f4", ("Time", "south_north", "west_east"), **kw)[0] = arr
 
 
 class PlotRmseTest(unittest.TestCase):
@@ -47,12 +52,17 @@ class PlotRmseTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.write_nr(plane(NR_LAT, NR_LON))
 
-    def write_nr(self, hfx):
+    def write_nr(self, hfx, fields=None):
         psfc = 101000.0 + 1000.0 * ((NR_LAT - CLAT) ** 2 + (NR_LON - CLON) ** 2)
-        write_nc(plot_rmse.nr_file(self.root, TIME), NR_LAT, NR_LON, hfx, psfc=psfc)
+        write_nc(plot_rmse.nr_file(self.root, TIME), NR_LAT, NR_LON, hfx, psfc=psfc, fields=fields)
 
-    def write_member(self, exp, filt, member, hfx, fill=None):
-        write_nc(plot_rmse.member_file(self.root, exp, filt, member, TIME), MLAT, MLON, hfx, fill=fill)
+    def write_member(self, exp, filt, member, hfx, fill=None, fields=None):
+        write_nc(plot_rmse.member_file(self.root, exp, filt, member, TIME), MLAT, MLON, hfx,
+                 fill=fill, fields=fields)
+
+    def write_nr_dual(self):
+        base = plane(NR_LAT, NR_LON)
+        self.write_nr(base, fields={"TSK": base, "T2": base})
 
     def write_all(self, b1=0.0, b2=0.0, overrides=None):
         base = plane(MLAT, MLON)
@@ -157,6 +167,89 @@ class PlotRmseTest(unittest.TestCase):
         for filt in plot_rmse.FILTERS:
             self.assertIn(filt, plot_rmse.FILTER_LINESTYLES)
             self.assertIn(filt, plot_rmse.FILTER_MARKERS)
+
+    def test_dual_variable_tsk_t2_prior_cycle(self):
+        self.write_nr_dual()
+        biases = {
+            ("oceanAssim0Run0", "EAKF"): (2.0, 5.0),
+            ("oceanAssim0Run0", "QCF_RHF"): (4.0, 1.0),
+            ("oceanAssim0Run1", "EAKF"): (1.0, 8.0),
+            ("oceanAssim0Run1", "QCF_RHF"): (3.0, 2.0),
+            ("oceanAssim1Run1", "EAKF"): (6.0, 4.0),
+            ("oceanAssim1Run1", "QCF_RHF"): (2.0, 9.0),
+        }
+        base = plane(MLAT, MLON)
+        t_name = "2018-09-10_03:00:00"
+        for exp in plot_rmse.EXPERIMENTS:
+            for filt in plot_rmse.FILTERS:
+                tsk_b, t2_b = biases[(exp, filt)]
+                fields = {"TSK": base + tsk_b, "T2": base + t2_b}
+                for mem in ("001", "002"):
+                    self.write_member(exp, filt, mem, np.zeros_like(base), fields=fields)
+                    decoy = (self.root / exp / filt / "wrfout" / "10_03_00" / mem
+                             / f"wrfout_d02_{t_name}")
+                    write_nc(decoy, MLAT, MLON, np.zeros_like(base),
+                             fields={"TSK": base + tsk_b + 500.0, "T2": base + t2_b + 1000.0})
+                    self.assertTrue(decoy.exists())
+                self.assertEqual(
+                    plot_rmse.member_file(self.root, exp, filt, "001", TIME),
+                    self.root / exp / filt / "wrfout" / "10_00_00" / "001" / f"wrfout_d02_{t_name}")
+        for hour, cycle in ((6, "10_03_00"), (9, "10_06_00")):
+            t = datetime(2018, 9, 10, hour, 0)
+            self.assertEqual(
+                plot_rmse.member_file(self.root, "e", "EAKF", "001", t),
+                self.root / "e" / "EAKF" / "wrfout" / cycle / "001"
+                / f"wrfout_d02_2018-09-10_{hour:02d}:00:00")
+        with patch.object(plot_rmse, "MEMBERS", ["001", "002"]):
+            results = plot_rmse.evaluate_time_variables(self.root, TIME, ("TSK", "T2"))
+        self.assertEqual(set(results), {"TSK", "T2"})
+        for var, idx in (("TSK", 0), ("T2", 1)):
+            recs = {(r["experiment"], r["filter"]): r for r in results[var]}
+            self.assertEqual(len(recs), 6)
+            base_rmse = biases[plot_rmse.BASELINE][idx]
+            for key, r in recs.items():
+                expected = biases[key][idx]
+                self.assertEqual(r["source_cycle"], "10_00_00", msg=f"{var} {key}")
+                self.assertEqual(r["time"], t_name, msg=f"{var} {key}")
+                self.assertEqual(r["n_members"], 2, msg=f"{var} {key}")
+                self.assertAlmostEqual(r["rmse_k"], expected, delta=0.01, msg=f"{var} {key}")
+                self.assertAlmostEqual(r["baseline_rmse_k"], base_rmse, delta=0.01, msg=f"{var} {key}")
+                self.assertAlmostEqual(r["improvement_percent"],
+                                       (base_rmse - expected) / base_rmse * 100.0,
+                                       delta=0.01, msg=f"{var} {key}")
+        self.assertAlmostEqual(
+            next(r["rmse_k"] for r in results["TSK"]
+                 if (r["experiment"], r["filter"]) == plot_rmse.BASELINE), 2.0, delta=0.01)
+        self.assertAlmostEqual(
+            next(r["rmse_k"] for r in results["T2"]
+                 if (r["experiment"], r["filter"]) == plot_rmse.BASELINE), 5.0, delta=0.01)
+
+    def test_main_tsk_t2_generates_four_pngs_two_csvs(self):
+        self.write_nr_dual()
+        base = plane(MLAT, MLON)
+        fields = {"TSK": base + 1.0, "T2": base + 2.0}
+        for exp in plot_rmse.EXPERIMENTS:
+            for filt in plot_rmse.FILTERS:
+                self.write_member(exp, filt, "001", np.zeros_like(base), fields=fields)
+                self.write_member(exp, filt, "002", np.zeros_like(base), fields=fields)
+        out_dir = self.root / "out"
+        argv = ["plot_rmse.py", "--root", str(self.root), "--out-dir", str(out_dir),
+                "--variables", "TSK", "T2"]
+        with patch.object(plot_rmse, "build_times", return_value=[TIME]), \
+                patch.object(plot_rmse, "MEMBERS", ["001", "002"]), \
+                patch.object(sys, "argv", argv), \
+                redirect_stdout(io.StringIO()):
+            plot_rmse.main()
+        pngs = sorted(p.name for p in out_dir.glob("*.png"))
+        csvs = sorted(p.name for p in out_dir.glob("*.csv"))
+        self.assertEqual(csvs, ["t2_rmse_timeseries.csv", "tsk_rmse_timeseries.csv"])
+        self.assertEqual(pngs, ["t2_rmse_absolute.png", "t2_rmse_relative.png",
+                                "tsk_rmse_absolute.png", "tsk_rmse_relative.png"])
+        for name, expected in (("tsk_rmse_timeseries.csv", 1.0), ("t2_rmse_timeseries.csv", 2.0)):
+            with open(out_dir / name, newline="") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 6, msg=name)
+            self.assertAlmostEqual(float(rows[0]["rmse_k"]), expected, delta=0.01, msg=name)
 
 
 if __name__ == "__main__":

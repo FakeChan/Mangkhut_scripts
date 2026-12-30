@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -40,11 +42,17 @@ BASE_TIME = datetime(2018, 9, 10, 0, 0)
 INNER_RADIUS_KM = 150.0
 NR_BUFFER_KM = 250.0
 VARIABLE = "HFX"
+VARIABLE_SPECS = {
+    "HFX": {"unit": "W m-2", "rmse_col": "rmse_w_m2", "baseline_col": "baseline_rmse_w_m2"},
+    "TSK": {"unit": "K", "rmse_col": "rmse_k", "baseline_col": "baseline_rmse_k"},
+    "T2": {"unit": "K", "rmse_col": "rmse_k", "baseline_col": "baseline_rmse_k"},
+}
 
 
 def cycle_dir_for_time(t: datetime) -> str:
     hours = int((t - BASE_TIME).total_seconds() // (3 * 3600))
     start = BASE_TIME + timedelta(hours=3 * hours)
+    # 03/06/09 UTC are cycle starts: use the previous cycle's final wrfout as prior.
     if t == start and start > BASE_TIME:
         start -= timedelta(hours=3)
     return f"{start.day:02d}_{start.hour:02d}_00"
@@ -58,7 +66,7 @@ def nr_file(root: Path, t: datetime) -> Path:
     return root / "NR_wrfout" / "2domain" / f"wrfout_d02_{wrf_time_name(t)}"
 
 
-def read_field(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def read_fields(path: Path, variables: Sequence[str]) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
     def _load(nc: Dataset, name: str) -> np.ndarray:
         arr = np.ma.asarray(nc.variables[name][0], dtype=float)
         return np.asarray(np.ma.filled(arr, np.nan), dtype=float)
@@ -66,78 +74,128 @@ def read_field(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     with Dataset(path) as nc:
         lats = _load(nc, "XLAT")
         lons = _load(nc, "XLONG")
-        values = _load(nc, VARIABLE)
+        values = {name: _load(nc, name) for name in variables}
     return lats, lons, values
 
 
-def build_nr_interpolator(path: Path, center_lat: float, center_lon: float) -> LinearNDInterpolator:
-    lats, lons, values = read_field(path)
+def read_field(path: Path, variable: str = VARIABLE) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    lats, lons, values = read_fields(path, [variable])
+    return lats, lons, values[variable]
+
+
+def _nr_interpolator(lats: np.ndarray, lons: np.ndarray, values: np.ndarray,
+                     center_lat: float, center_lon: float,
+                     variable: str, path: Path) -> LinearNDInterpolator:
     sel = latlon_distance_km(lats, lons, center_lat, center_lon) <= NR_BUFFER_KM
     pts = np.column_stack((lons[sel], lats[sel]))
     vals = values[sel]
     ok = np.isfinite(pts).all(axis=1) & np.isfinite(vals)
     if ok.sum() < 3:
-        raise ValueError(f"Not enough NR {VARIABLE} points within {NR_BUFFER_KM} km: {path}")
+        raise ValueError(f"Not enough NR {variable} points within {NR_BUFFER_KM} km: {path}")
     return LinearNDInterpolator(pts[ok], vals[ok], fill_value=np.nan)
 
 
-def evaluate_time(root: Path, t: datetime) -> list[dict]:
+def build_nr_interpolator(path: Path, center_lat: float, center_lon: float,
+                          variable: str = VARIABLE) -> LinearNDInterpolator:
+    lats, lons, values = read_field(path, variable)
+    return _nr_interpolator(lats, lons, values, center_lat, center_lon, variable, path)
+
+
+def evaluate_time_variables(root: Path, t: datetime,
+                            variables: Sequence[str]) -> dict[str, list[dict]]:
+    variables = list(dict.fromkeys(variables))
+    for var in variables:
+        if var not in VARIABLE_SPECS:
+            raise ValueError(f"Unsupported variable: {var}")
+
     nrf = nr_file(root, t)
     clat, clon, cpres = read_nr_tc_center(nrf)
-    interp = build_nr_interpolator(nrf, clat, clon)
-    grid_cache: dict[tuple, tuple] = {}
-    records = []
+    nr_lats, nr_lons, nr_values = read_fields(nrf, variables)
+    interps = {
+        var: _nr_interpolator(nr_lats, nr_lons, nr_values[var],
+                              clat, clon, var, nrf)
+        for var in variables
+    }
+    geom_cache: dict[tuple, tuple] = {}
+    nr_cache: dict[tuple, tuple] = {}
+    source_cycle = cycle_dir_for_time(t)
+    records: dict[str, list[dict]] = {var: [] for var in variables}
 
     for exp in EXPERIMENTS:
         for filt in FILTERS:
-            rmses, points = [], []
+            stats = {var: {"rmses": [], "points": []} for var in variables}
             for mem in MEMBERS:
                 mf = member_file(root, exp, filt, mem, t)
                 if not mf.exists():
                     raise FileNotFoundError(mf)
-                lats, lons, vals = read_field(mf)
+                lats, lons, vals_by_var = read_fields(mf, variables)
                 key = (lats.shape, float(lats[0, 0]), float(lats[-1, -1]),
                        float(lons[0, 0]), float(lons[-1, -1]))
-                hit = grid_cache.get(key)
+                hit = geom_cache.get(key)
                 if hit is not None and np.array_equal(hit[0], lats) and np.array_equal(hit[1], lons):
-                    nr_on, grid_mask = hit[2], hit[3]
+                    radius_mask = hit[2]
                 else:
-                    nr_on = np.asarray(interp(lons, lats), dtype=float)
-                    grid_mask = np.isfinite(nr_on) & (
-                        latlon_distance_km(lats, lons, clat, clon) <= INNER_RADIUS_KM)
-                    grid_cache[key] = (lats, lons, nr_on, grid_mask)
-                mask = grid_mask & np.isfinite(vals)
-                n = int(mask.sum())
-                if n == 0:
-                    raise ValueError(
-                        f"No valid {VARIABLE} grid points within {INNER_RADIUS_KM:g} km: {mf}")
-                points.append(n)
-                rmses.append(spatial_rmse(vals, nr_on, mask))
+                    radius_mask = latlon_distance_km(lats, lons, clat, clon) <= INNER_RADIUS_KM
+                    geom_cache[key] = (lats, lons, radius_mask)
+                for var in variables:
+                    nhit = nr_cache.get((var, key))
+                    if nhit is not None and np.array_equal(nhit[0], lats) and np.array_equal(nhit[1], lons):
+                        nr_on = nhit[2]
+                    else:
+                        nr_on = np.asarray(interps[var](lons, lats), dtype=float)
+                        nr_cache[(var, key)] = (lats, lons, nr_on)
+                    vals = vals_by_var[var]
+                    grid_mask = radius_mask & np.isfinite(nr_on)
+                    mask = grid_mask & np.isfinite(vals)
+                    n = int(mask.sum())
+                    if n == 0:
+                        raise ValueError(
+                            f"No valid {var} grid points within {INNER_RADIUS_KM:g} km: {mf}")
+                    stats[var]["points"].append(n)
+                    stats[var]["rmses"].append(spatial_rmse(vals, nr_on, mask))
 
-            finite = np.isfinite(rmses)
-            mean_rmse = float(np.mean(np.asarray(rmses)[finite])) if finite.any() else np.nan
-            records.append({
-                "time": wrf_time_name(t),
-                "experiment": exp,
-                "filter": filt,
-                "center_lat": clat,
-                "center_lon": clon,
-                "center_pressure": cpres,
-                "n_members": int(finite.sum()),
-                "mean_points": float(np.mean(points)) if points else np.nan,
-                "rmse_w_m2": mean_rmse,
-            })
+            for var in variables:
+                rmse_col = VARIABLE_SPECS[var]["rmse_col"]
+                rmses = stats[var]["rmses"]
+                points = stats[var]["points"]
+                finite = np.isfinite(rmses)
+                mean_rmse = float(np.mean(np.asarray(rmses)[finite])) if finite.any() else np.nan
+                records[var].append({
+                    "time": wrf_time_name(t),
+                    "experiment": exp,
+                    "filter": filt,
+                    "center_lat": clat,
+                    "center_lon": clon,
+                    "center_pressure": cpres,
+                    "n_members": int(finite.sum()),
+                    "mean_points": float(np.mean(points)) if points else np.nan,
+                    rmse_col: mean_rmse,
+                    "source_cycle": source_cycle,
+                })
 
-    base_rmse = next(r["rmse_w_m2"] for r in records
-                     if (r["experiment"], r["filter"]) == BASELINE)
-    for r in records:
-        val = r["rmse_w_m2"]
-        r["baseline_rmse_w_m2"] = base_rmse
-        if np.isfinite(base_rmse) and base_rmse != 0.0 and np.isfinite(val):
-            r["improvement_percent"] = (base_rmse - val) / base_rmse * 100.0
-        else:
-            r["improvement_percent"] = np.nan
+    for var in variables:
+        spec = VARIABLE_SPECS[var]
+        rmse_col, baseline_col = spec["rmse_col"], spec["baseline_col"]
+        recs = records[var]
+        base_rmse = next(r[rmse_col] for r in recs
+                         if (r["experiment"], r["filter"]) == BASELINE)
+        for r in recs:
+            val = r[rmse_col]
+            r[baseline_col] = base_rmse
+            if np.isfinite(base_rmse) and base_rmse != 0.0 and np.isfinite(val):
+                r["improvement_percent"] = (base_rmse - val) / base_rmse * 100.0
+            else:
+                r["improvement_percent"] = np.nan
     return records
+
+
+def evaluate_time(root: Path, t: datetime) -> list[dict]:
+    return evaluate_time_variables(root, t, (VARIABLE,))[VARIABLE]
+
+
+def evaluate_worker(job: tuple[Path, datetime, tuple[str, ...]]) -> dict[str, list[dict]]:
+    root, t, variables = job
+    return evaluate_time_variables(root, t, variables)
 
 
 def exp_color(exp: str) -> str:
@@ -167,33 +225,66 @@ def plot_series(df: pd.DataFrame, y_col: str, ylabel: str, out_png: Path, percen
     plt.close(fig)
 
 
+def axis_labels(variable: str) -> tuple[str, str]:
+    if variable == VARIABLE:
+        abs_label = f"TC {INNER_RADIUS_KM:g} km mean member RMSE of {variable} (W m-2)"
+        rel_label = f"{variable} RMSE improvement vs {BASELINE[0]} / {BASELINE[1]} (%)"
+    else:
+        unit = VARIABLE_SPECS[variable]["unit"]
+        abs_label = f"{variable} {INNER_RADIUS_KM:g} km RMSE ({unit})"
+        rel_label = f"{variable} RMSE improvement vs baseline (%)"
+    return abs_label, rel_label
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=Path("./figs"))
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--variables", nargs="+", default=[VARIABLE],
+                        help="WRF 2D variables to evaluate (default: HFX)")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Number of worker processes for times (default: 1)")
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
+    variables = list(dict.fromkeys(args.variables))
+    for var in variables:
+        if var not in VARIABLE_SPECS:
+            parser.error(f"unsupported variable: {var}")
 
     times = build_times("2018-09-10_00:30:00", "2018-09-10_09:00:00", 30)
-    records = []
-    for t in times:
-        print(f"Processing {wrf_time_name(t)}")
-        records.extend(evaluate_time(args.root, t))
-    df = pd.DataFrame.from_records(records)
+    jobs = [(args.root, t, tuple(variables)) for t in times]
+    results: list[dict[str, list[dict]]] = []
+    if args.workers == 1:
+        for t, job in zip(times, jobs):
+            print(f"Processing {wrf_time_name(t)}", flush=True)
+            results.append(evaluate_worker(job))
+    else:
+        with ProcessPoolExecutor(max_workers=args.workers) as executor:
+            for i, (t, res) in enumerate(zip(times, executor.map(evaluate_worker, jobs)), start=1):
+                print(f"Processed {wrf_time_name(t)} ({i}/{len(times)})", flush=True)
+                results.append(res)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = args.out_dir / "hfx_rmse_timeseries.csv"
-    df.to_csv(csv_path, index=False)
+    for var in variables:
+        records = []
+        for res in results:
+            records.extend(res[var])
+        df = pd.DataFrame.from_records(records)
+        name = var.lower()
+        csv_path = args.out_dir / f"{name}_rmse_timeseries.csv"
+        df.to_csv(csv_path, index=False)
 
-    plot_df = df.assign(time_dt=pd.to_datetime(df["time"], format="%Y-%m-%d_%H:%M:%S"))
-    abs_png = args.out_dir / "hfx_rmse_absolute.png"
-    rel_png = args.out_dir / "hfx_rmse_relative.png"
-    plot_series(plot_df, "rmse_w_m2",
-                f"TC {INNER_RADIUS_KM:g} km mean member RMSE of {VARIABLE} (W m-2)", abs_png)
-    plot_series(plot_df, "improvement_percent",
-                f"{VARIABLE} RMSE improvement vs {BASELINE[0]} / {BASELINE[1]} (%)", rel_png, percent=True)
-    print(f"Saved {csv_path}")
-    print(f"Saved {abs_png}")
-    print(f"Saved {rel_png}")
+        plot_df = df.assign(time_dt=pd.to_datetime(df["time"], format="%Y-%m-%d_%H:%M:%S"))
+        rmse_col = VARIABLE_SPECS[var]["rmse_col"]
+        abs_png = args.out_dir / f"{name}_rmse_absolute.png"
+        rel_png = args.out_dir / f"{name}_rmse_relative.png"
+        abs_label, rel_label = axis_labels(var)
+        plot_series(plot_df, rmse_col, abs_label, abs_png)
+        plot_series(plot_df, "improvement_percent", rel_label, rel_png, percent=True)
+        print(f"Saved {csv_path}")
+        print(f"Saved {abs_png}")
+        print(f"Saved {rel_png}")
 
 
 if __name__ == "__main__":
