@@ -71,10 +71,13 @@ FIG7_COLUMNS = (
 )
 
 # 08:30 exclusions for the new variables.  TSK/T2 exclusions live in the
-# prior mwr_ensmean CSVs (TSK: 033; T2: 033, 048).
+# prior mwr_ensmean CSVs (TSK: 033; T2: 033, 048).  Both 033 and 048 have
+# fully masked OM_TMP[0,0] at 08:30.  HFX has no rule exclusions there: all
+# 50 members (including 033 and 048) are kept when finite; 048 is inspected
+# for non-finite HFX on ocean points.
 RULE_EXCLUSIONS = {
-    "OM_TMP": {datetime(2018, 9, 10, 8, 30): ("033",)},
-    "HFX": {datetime(2018, 9, 10, 8, 30): ("033",)},
+    "OM_TMP": {datetime(2018, 9, 10, 8, 30): ("033", "048")},
+    "HFX": {},
 }
 HFX_INSPECT_AT = {datetime(2018, 9, 10, 8, 30): ("048",)}
 ENS_CSV_NAMES = {"T2": "t2_rmse_timeseries.csv", "TSK": "tsk_rmse_timeseries.csv"}
@@ -463,7 +466,7 @@ def _load_cache_arrays(path: Path) -> dict[str, np.ndarray]:
         return {key: np.asarray(z[key]) for key in z.files}
 
 
-def _cache_is_valid(path: Path, tname: str, members: list[str],
+def _cache_is_valid(path: Path, t: datetime, tname: str, members: list[str],
                     signature: list[list], has_forecast: bool,
                     has_cycle: bool, cycle_hour: int | None) -> bool:
     path = Path(path)
@@ -493,6 +496,17 @@ def _cache_is_valid(path: Path, tname: str, members: list[str],
     if bool(meta.get("has_cycle")) != bool(has_cycle):
         return False
     if meta.get("cycle_hour") != cycle_hour:
+        return False
+    expected_rules = {
+        "OM_TMP": sorted(_excluded_for("OM_TMP", t, members)),
+        "HFX": sorted(_excluded_for("HFX", t, members)),
+    }
+    stored_rules = meta.get("rule_exclusions")
+    if stored_rules is None:
+        # Pre-rule-metadata caches are reusable only when no rule applies.
+        if any(expected_rules.values()):
+            return False
+    elif stored_rules != expected_rules:
         return False
     center = meta.get("center")
     if not isinstance(center, list) or len(center) != 3:
@@ -1114,7 +1128,7 @@ def process_time(root: Path, t: datetime, ens_dir: Path, cache_dir: Path,
         raise ValueError(f"Unsupported time: {tname}")
     signature = input_signature(root, t, ens_dir, members)
     cache_path = cache_dir / cache_filename(t)
-    if _cache_is_valid(cache_path, tname, members, signature,
+    if _cache_is_valid(cache_path, t, tname, members, signature,
                        has_forecast, has_cycle, hour):
         return {"time": tname, "status": "hit"}
 
@@ -1128,6 +1142,10 @@ def process_time(root: Path, t: datetime, ens_dir: Path, cache_dir: Path,
         "has_cycle": has_cycle,
         "cycle_hour": hour,
         "radius_km": plot_rmse.INNER_RADIUS_KM,
+        "rule_exclusions": {
+            "OM_TMP": sorted(_excluded_for("OM_TMP", t, members)),
+            "HFX": sorted(_excluded_for("HFX", t, members)),
+        },
     }
     arrays: dict[str, np.ndarray] = {"time": np.array(tname)}
     nrf = _nr_path(root, t)

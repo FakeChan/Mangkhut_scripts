@@ -121,10 +121,15 @@ def write_file(path: Path, stamp: str, lat: np.ndarray, lon: np.ndarray,
             nc.createDimension("ocean_layer_stag", OCEAN_LAYERS)
             var = nc.createVariable(
                 "OM_TMP", "f4",
-                ("Time", "ocean_layer_stag", "south_north", "west_east"))
+                ("Time", "ocean_layer_stag", "south_north", "west_east"),
+                fill_value=np.float32(9.969209968386869e36))
             var.units = om_units
-            var[0, 0] = np.asarray(om_top, dtype=np.float32)
-            var[0, 1] = np.asarray(om_top + 1000.0, dtype=np.float32)
+            if isinstance(om_top, np.ma.MaskedArray):
+                var[0, 0] = om_top
+                var[0, 1] = om_top + 1000.0
+            else:
+                var[0, 0] = np.asarray(om_top, dtype=np.float32)
+                var[0, 1] = np.asarray(om_top + 1000.0, dtype=np.float32)
 
 
 def _read_direct(path: Path, name: str) -> np.ndarray:
@@ -220,21 +225,27 @@ def build_fixture(base: Path) -> dict:
             tsk=nr_plane("TSK", NR_LAT, NR_LON),
             t2=nr_plane("T2", NR_LAT, NR_LON), psfc=psfc)
 
-    # Forecast wrfouts for the four WC/SC groups (033 absent at 08:30).
+    # Forecast wrfouts for the four WC/SC groups (033 present at 08:30 for
+    # HFX; 033 and 048 carry fully masked OM_TMP[0,0] there).
     for t in ftimes:
         stamp = plot_rmse.wrf_time_name(t)
         t_idx = t_index[stamp]
         excluded_tsk = set(mwr_cache.EXCLUSIONS["TSK"].get(t, ()))
+        active_union = set()
+        for var in ("TSK", "OM_TMP", "HFX"):
+            active_union.update(mp._active_members(var, t, members))
         for coupling, exp in mp.COUPLINGS:
             for filt in mp.FILTERS:
                 gi = group_index(coupling, filt)
                 for mi, member in enumerate(members):
-                    if member in excluded_tsk:
+                    if member not in active_union:
                         continue
                     lm = np.zeros_like(MLAT)
                     if t == MEMBER_LAND_TIME and exp == mp.WC_EXP and filt == "EAKF" and member == "001":
                         lm[MEMBER_LAND_IDX] = 1.0
                     om = nr_plane("OM_TMP", MLAT, MLON) + err_om(t_idx, gi, mi)
+                    if t == INVALID_TIME and member in ("033", "048"):
+                        om = np.ma.masked_all(MLAT.shape, dtype=np.float64)
                     hfx = nr_plane("HFX", MLAT, MLON) + err_hfx(t_idx, gi, mi)
                     if t == INVALID_TIME and member == "048":
                         hfx = hfx.copy()
@@ -530,8 +541,8 @@ class SyntheticPathwayIntegrationTest(unittest.TestCase):
             t2_base = masks["t2_base"]
             nr_om = masks["om_on"]
             nr_hfx = nr_plane("HFX", MLAT, MLON)
-            excluded_om = {"033"} if t == INVALID_TIME else set()
-            excluded_hfx = {"033", "048"} if t == INVALID_TIME else set()
+            excluded_om = {"033", "048"} if t == INVALID_TIME else set()
+            excluded_hfx = {"048"} if t == INVALID_TIME else set()
             t2_n = expected_nmembers("T2", t, members)
             tsk_n = expected_nmembers("TSK", t, members)
             for ti, (coupling, exp, filt) in enumerate(mp.GROUPS):
@@ -568,15 +579,33 @@ class SyntheticPathwayIntegrationTest(unittest.TestCase):
                 self.assertEqual(
                     float(by_var["TSK"]["rmse"]),
                     float(ens_score("TSK", t_idx, gi)))
-        # 08:30 cache reports the inspected 048 HFX exclusion.
+        # 08:30 cache reports the OM_TMP rule exclusions and the inspected
+        # 048 HFX exclusion; 033 is kept for HFX when finite.
         arrays = load_cache(self.out_dir / "cache", INVALID_TIME)
         meta = cache_meta(arrays)
-        self.assertEqual(meta["forecast_report"]["om_excluded"], ["033"])
-        self.assertEqual(meta["forecast_report"]["hfx_excluded"], ["033", "048"])
+        self.assertEqual(meta["rule_exclusions"],
+                         {"OM_TMP": ["033", "048"], "HFX": []})
+        self.assertEqual(meta["forecast_report"]["om_excluded"], ["033", "048"])
+        self.assertEqual(meta["forecast_report"]["hfx_excluded"], ["048"])
         self.assertEqual(meta["forecast_report"]["hfx_extra_excluded"], ["048"])
         self.assertTrue(any("non-finite" in line and "048" in line
                             for line in self.first_stdout.splitlines()))
-        # 033 files were deliberately absent at 08:30 and never required.
+        self.assertFalse(any("033" in line and "for HFX" in line
+                             for line in self.first_stdout.splitlines()))
+        # 033 files exist at 08:30 and are used for HFX.
+        for exp in (mp.WC_EXP, mp.SC_EXP):
+            for filt in mp.FILTERS:
+                self.assertTrue(plot_rmse.member_file(
+                    self.root_dir, exp, filt, "033", INVALID_TIME).is_file())
+        for member in ("033", "048"):
+            om = _read_direct(plot_rmse.member_file(
+                self.root_dir, mp.WC_EXP, "EAKF", member, INVALID_TIME),
+                "OM_TMP")
+            self.assertTrue(np.isnan(om).all())
+        hfx_col = list(mp.VARIABLES).index("HFX")
+        om_col = list(mp.VARIABLES).index("OM_TMP")
+        self.assertTrue((arrays["f_nmembers"][:, hfx_col] == 2).all())
+        self.assertTrue((arrays["f_nmembers"][:, om_col] == 1).all())
 
     def test_land_common_ocean_mask_and_nc_support(self):
         masks_0100 = expected_masks(self.root_dir, MEMBER_LAND_TIME, INTEGRATION_MEMBERS)
@@ -626,6 +655,29 @@ class SyntheticPathwayIntegrationTest(unittest.TestCase):
             self.assertIn("Done 2018-09-10_06:00:00", text)
             self.assertEqual(text.count(": computed"), 1)
             self.assertEqual(text.count(": hit"), 18)
+            # Old 08:30 cache (pre-fix exclusion metadata) is rejected; other
+            # times' caches lacking rule metadata remain reusable.
+            p0830 = out_copy / "cache" / "0830.npz"
+            arrs = load_cache(out_copy / "cache", INVALID_TIME)
+            meta = cache_meta(arrs)
+            meta.pop("rule_exclusions", None)
+            meta["forecast_report"]["om_excluded"] = ["033"]
+            meta["forecast_report"]["hfx_excluded"] = ["033", "048"]
+            arrs["metadata"] = np.array(json.dumps(meta))
+            mwr_cache.save_cache_atomic(p0830, arrs)
+            p0100 = out_copy / "cache" / "0100.npz"
+            arrs1 = load_cache(out_copy / "cache", MEMBER_LAND_TIME)
+            meta1 = cache_meta(arrs1)
+            meta1.pop("rule_exclusions", None)
+            arrs1["metadata"] = np.array(json.dumps(meta1))
+            mwr_cache.save_cache_atomic(p0100, arrs1)
+            text = run_main(self.root_dir, self.ens_dir, out_copy, workers=1)
+            self.assertEqual(text.count(": computed"), 1)
+            self.assertEqual(text.count(": hit"), 18)
+            self.assertIn("Done 2018-09-10_08:30:00 (18/19): computed", text)
+            self.assertEqual(
+                cache_meta(load_cache(out_copy / "cache", INVALID_TIME))[
+                    "forecast_report"]["om_excluded"], ["033", "048"])
             # Touch one forecast member input and delete 08:30: only those two
             # times recompute (parallel workers=2).
             target = plot_rmse.member_file(
