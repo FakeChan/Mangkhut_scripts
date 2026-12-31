@@ -86,22 +86,9 @@ def _read_nr_var(nc, name, nlev=None):
         raw = var[0, slice(0, nlev)] if ndim is None or ndim >= 4 else var[slice(0, nlev)]
     return _clean(raw, getattr(var, "_FillValue", None))
 def _read_center(root, t):
-    fn, value = plot_rmse.read_nr_tc_center, None
-    for args in ((t,), (plot_rmse.nr_file(root, t),), (root, t), ((root, t),)):
-        try:
-            value = fn(*args)
-            break
-        except (TypeError, AttributeError, FileNotFoundError, KeyError, AssertionError):
-            pass
-    if value is None:
+    vals = tuple(plot_rmse.read_nr_tc_center(plot_rmse.nr_file(root, t)))
+    if len(vals) < 2:
         raise ValueError(f"Could not read NR TC center for {_time_str(t)}")
-    if isinstance(value, dict):
-        return float(value.get("lat", value.get("center_lat"))), float(value.get("lon", value.get("center_lon")))
-    if hasattr(value, "lat") and hasattr(value, "lon"):
-        return float(value.lat), float(value.lon)
-    vals = tuple(value)
-    if len(vals) == 3 and isinstance(vals[0], datetime):
-        vals = vals[1:]
     return float(vals[0]), float(vals[1])
 def _wrap_lon(lon, lon0): return lon0 + ((np.asarray(lon) - lon0 + 180.0) % 360.0 - 180.0)
 def _member_path(root, t, stage, group, member, cycle_hour):
@@ -410,11 +397,14 @@ def _run_task(root_str, out_dir_str, t, force):
     cache = _cache_path(out_dir, t)
     if cache.exists() and not force:
         try:
-            return _load_cache(cache)
+            result = _load_cache(cache)
+            print(f"Done {_time_str(t)} (cached)", flush=True)
+            return result
         except (OSError, ValueError, KeyError, json.JSONDecodeError):
             pass
     result = compute_time(root, t)
     _save_cache(cache, t, result)
+    print(f"Done {_time_str(t)} (computed)", flush=True)
     return result
 def _atomic_csv(path, columns, rows):
     path = Path(path)
