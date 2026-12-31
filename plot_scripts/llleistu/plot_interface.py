@@ -343,8 +343,13 @@ def _contour_if_variable(ax, x, y, z) -> None:
     lo, hi = float(finite.min()), float(finite.max())
     if not np.isfinite(hi - lo) or np.isclose(hi, lo, rtol=1e-6, atol=1e-10):
         return
-    ax.contour(x, y, z, levels=np.linspace(lo, hi, 5),
-               colors="0.15", linewidths=0.4, alpha=0.45)
+    cs = ax.contour(x, y, z, levels=np.linspace(lo, hi, 5),
+                    colors="0.15", linewidths=0.65, alpha=0.7)
+    if cs is not None and len(getattr(cs, "levels", ())):
+        try:
+            ax.clabel(cs, fmt="%.3f", fontsize=6.5)
+        except (ValueError, TypeError, RuntimeError):
+            pass
 
 
 def _draw_profile_panel(ax, field, boundary, vmax, title, y_label,
@@ -407,10 +412,12 @@ def plot_fig10(atm_df: pd.DataFrame, ocean_df: pd.DataFrame, out_dir: Path) -> N
         wc_ens = _profile_pivot(df, "WC", "QCF_RHF", "ens_mean", cycle=0)
         contours = (_with_level_coords(
             _difference(sc_ens, sc_ens, wc_ens), level_y), None, None)
-        vmax = _symmetric_max([f[0] for f in fields if f is not None])
+        vmax_sc_wc = _symmetric_max([fields[0][0] if fields[0] is not None else None,
+                                     fields[1][0] if fields[1] is not None else None])
+        vmax_filt = _symmetric_max([fields[2][0] if fields[2] is not None else None])
         bname = "PBLH" if row == 0 else "ML depth"
         first = 97 if row == 0 else 100
-        ims = []
+        sc_wc_ims, filt_im = [], None
         for j in range(3):
             if j == 0:
                 label, note = f"00 UTC {variable}: SC vs WC (QCF_RHF)", f"dashed {bname}; contours SC−WC mean"
@@ -419,16 +426,23 @@ def plot_fig10(atm_df: pd.DataFrame, ocean_df: pd.DataFrame, out_dir: Path) -> N
             else:
                 label, note = f"3-cycle {variable}: SC filter gain", f"dashed {bname} (EAKF − QCF_RHF)"
             title = f"({chr(first + j)}) {label}\n{note}"
+            vmax = vmax_filt if j == 2 else vmax_sc_wc
             im = _draw_profile_panel(axes[row, j], fields[j], boundaries[j], vmax,
                                      title, ylabel if j == 0 else "", lim,
                                      invert=invert, contour=contours[j])
             if im is not None:
-                ims.append(im)
+                if j == 2:
+                    filt_im = im
+                else:
+                    sc_wc_ims.append(im)
             if row == 1:
                 axes[row, j].set_xlabel("Lead time (h)")
-        if ims:
-            fig.colorbar(ims[-1], ax=list(axes[row]), shrink=0.9, pad=0.015,
-                         label="RMSE reduction (K; blue = better)")
+        if sc_wc_ims:
+            fig.colorbar(sc_wc_ims[-1], ax=list(axes[row, :2]), shrink=0.9, pad=0.015,
+                         label="SC vs WC: RMSE reduction (K; blue = better)")
+        if filt_im is not None:
+            fig.colorbar(filt_im, ax=axes[row, 2], shrink=0.9, pad=0.015,
+                         label="SC filter gain: RMSE reduction (K; blue = better)")
     _save(fig, out_dir, "fig10_vertical_propagation")
 
 
